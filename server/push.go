@@ -57,10 +57,22 @@ func (t *Topic) pushForData(fromUid types.Uid, data *MsgServerData, msgMarkedAsR
 		receipt.Channel = types.GrpToChn(t.name)
 	}
 
+	// Sender has admin rights in the group: used by the "admins only" notification preference.
+	senderIsAdmin := true
+	if t.cat == types.TopicCatGrp {
+		fromMode := t.perUser[fromUid].modeGiven & t.perUser[fromUid].modeWant
+		senderIsAdmin = fromMode.IsAdmin() || fromMode.IsOwner() || fromUid == systemUid()
+	}
+
 	for uid, pud := range t.perUser {
 		online := pud.online
 		if uid == fromUid && online == 0 {
 			// Make sure the sender's devices receive a silent push.
+			online = 1
+		}
+		if online == 0 && !senderIsAdmin && notifyAdminsOnly(pud.private) {
+			// The user wants to be alerted only by admin messages: deliver a silent push
+			// which still updates the unread counter.
 			online = 1
 		}
 
@@ -227,4 +239,14 @@ func sendPush(rcpt *push.Receipt) {
 		default:
 		}
 	}
+}
+
+// notifyAdminsOnly checks the subscription's private 'notify' preference.
+func notifyAdminsOnly(private any) bool {
+	if priv, ok := private.(map[string]any); ok {
+		if val, ok := priv["notify"].(string); ok {
+			return val == "admins"
+		}
+	}
+	return false
 }

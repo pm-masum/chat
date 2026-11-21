@@ -799,6 +799,9 @@ func main() {
 	mux.HandleFunc(config.ApiPath+"v0/channels", serveWebSocket)
 	// Handle long polling clients. Enable compression.
 	mux.Handle(config.ApiPath+"v0/channels/lp", gh.CompressHandler(http.HandlerFunc(serveLongPoll)))
+	// Admin console and system (official notices) endpoints.
+	mux.HandleFunc(config.ApiPath+"v0/sys/", adminHandler(config.ApiPath))
+	mux.HandleFunc(config.ApiPath+"v0/admin/", adminHandler(config.ApiPath))
 	if config.Media != nil {
 		// Handle uploads of large files.
 		mux.Handle(config.ApiPath+"v0/file/u/", gh.CompressHandler(http.HandlerFunc(largeFileReceiveHTTP)))
