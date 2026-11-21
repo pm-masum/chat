@@ -428,6 +428,7 @@ func serveAdmin(wrt http.ResponseWriter, req *http.Request, apiPath string) {
 			"users":      adminUsers,
 			"groups":     adminGroups,
 			"members":    adminMembers,
+			"usergroups": adminUserGroups,
 			"broadcasts": adminBroadcasts,
 		},
 		http.MethodPost: {
@@ -859,6 +860,66 @@ func adminMembers(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 		members = append(members, m)
 	}
 	writeJSON(wrt, http.StatusOK, map[string]any{"topic": topic, "members": members})
+}
+
+// adminUserGroups lists groups and channels a user belongs to, with the user's role in each.
+func adminUserGroups(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
+	uid := types.ParseUserId(req.URL.Query().Get("user"))
+	if uid.IsZero() {
+		writeErr(wrt, http.StatusBadRequest, types.ErrMalformed)
+		return
+	}
+	db, err := adminDB()
+	if err != nil {
+		writeErr(wrt, http.StatusNotImplemented, err)
+		return
+	}
+	_, sysChan, _ := ensureSystem()
+	ctx, cancel := dbCtx()
+	defer cancel()
+
+	rows, err := db.Query(ctx, `SELECT t.name, t.usebt, t.owner, t.public, t.touchedat, s.createdat, s.modewant, s.modegiven,
+		s.topic LIKE 'chn%',
+		(SELECT COUNT(*) FROM subscriptions m WHERE m.topic=t.name AND m.deletedat IS NULL)
+		FROM subscriptions s JOIN topics t ON t.name = 'grp' || substr(s.topic, 4)
+		WHERE s.userid=$1 AND s.deletedat IS NULL AND (s.topic LIKE 'grp%' OR s.topic LIKE 'chn%') AND t.state<>20
+		ORDER BY t.touchedat DESC NULLS LAST`, store.DecodeUid(uid))
+	if err != nil {
+		writeErr(wrt, http.StatusInternalServerError, err)
+		return
+	}
+	defer rows.Close()
+	groups := []map[string]any{}
+	for rows.Next() {
+		var name, want, given string
+		var isChan, reader bool
+		var owner, members int64
+		var public []byte
+		var touched *time.Time
+		var joined time.Time
+		if err := rows.Scan(&name, &isChan, &owner, &public, &touched, &joined, &want, &given, &reader, &members); err != nil {
+			logs.Warn.Println("admin: user groups scan", err)
+			continue
+		}
+		role := roleFromModes(want, given, owner == store.DecodeUid(uid))
+		if reader {
+			role = "reader"
+		}
+		g := map[string]any{
+			"id":      name,
+			"channel": isChan,
+			"public":  jsonOrNil(public),
+			"joined":  joined,
+			"role":    role,
+			"members": members,
+			"system":  name == sysChan,
+		}
+		if touched != nil {
+			g["touched"] = *touched
+		}
+		groups = append(groups, g)
+	}
+	writeJSON(wrt, http.StatusOK, map[string]any{"user": uid.UserId(), "groups": groups})
 }
 
 func adminBroadcasts(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
