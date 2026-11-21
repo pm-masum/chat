@@ -748,8 +748,8 @@ func main() {
 			cacheControlHandler(config.CacheControl,
 				// Optionally add Strict-Transport-Security and X-Frame-Options to the response.
 				optionalHttpHeaders(
-					// Add gzip compression.
-					gh.CompressHandler(
+					// Add gzip compression (except for Range requests).
+					compressUnlessRange(
 						// And add custom formatter of errors.
 						httpErrorHandler(
 							// Remove mount point prefix.

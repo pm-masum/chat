@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	gh "github.com/gorilla/handlers"
 	"net"
 	"net/http"
 	"net/url"
@@ -298,11 +299,38 @@ func cacheControlHandler(maxAge int, handler http.Handler) http.Handler {
 	if maxAge > 0 {
 		strMaxAge := strconv.Itoa(maxAge)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "must-revalidate, public, max-age="+strMaxAge)
+			if isAppEntryPoint(r.URL.Path) {
+				// Entry points must always be revalidated, or browsers and CDNs keep serving an old build.
+				w.Header().Set("Cache-Control", "no-cache")
+			} else {
+				w.Header().Set("Cache-Control", "must-revalidate, public, max-age="+strMaxAge)
+			}
 			handler.ServeHTTP(w, r)
 		})
 	}
 	return handler
+}
+
+// isAppEntryPoint reports static files which reference other, cache-busted files.
+func isAppEntryPoint(path string) bool {
+	switch strings.TrimPrefix(path, "/") {
+	case "", "index.html", "index-dev.html", "service-worker.js", "version.js", "firebase-init.js", "manifest.json":
+		return true
+	}
+	return false
+}
+
+// compressUnlessRange gzips responses except partial (Range) requests: compressing a 206 response
+// breaks it because Content-Range refers to uncompressed bytes (e.g. audio files fail to decode).
+func compressUnlessRange(handler http.Handler) http.Handler {
+	compressed := gh.CompressHandler(handler)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			handler.ServeHTTP(w, r)
+			return
+		}
+		compressed.ServeHTTP(w, r)
+	})
 }
 
 // Get API key from an HTTP request.
