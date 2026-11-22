@@ -14,7 +14,7 @@
 */}}
 
 {{define "subject" -}}
-Pendaftaran Tinode: konfirmasi email
+Pendaftaran MDL Connect: konfirmasi email
 {{- end}}
 
 {{define "body_html" -}}
@@ -24,7 +24,7 @@ Pendaftaran Tinode: konfirmasi email
 <p>Halo.</p>
 
 <p>Anda menerima pesan ini karena seseorang menggunakan alamat email Anda untuk mendaftar di
-<a href="{{.HostUrl}}">Tinode</a>.</p>
+<a href="{{.HostUrl}}">MDL Connect</a>.</p>
 
 <p><a href="{{.HostUrl}}#cred?method=email&code={{.Code}}&token={{.Token}}">Klik untuk mengonfirmasi</a>
 atau buka
@@ -33,9 +33,9 @@ dan masukkan kode berikut:</p>
 <blockquote><big>{{.Code}}</big></blockquote>
 <p>Anda mungkin perlu memasukkan nama pengguna dan kata sandi.</p>
 
-<p>Jika Anda tidak mendaftar di Tinode, abaikan saja pesan ini.</p>
+<p>Jika Anda tidak mendaftar di MDL Connect, abaikan saja pesan ini.</p>
 
-<p><a href="https://tinode.co/">Tim Tinode</a></p>
+<p><a href="{{.HostUrl}}">Tim MDL Connect</a></p>
 
 </body>
 </html>
@@ -45,7 +45,7 @@ dan masukkan kode berikut:</p>
 
 Halo.
 
-Anda menerima pesan ini karena seseorang menggunakan alamat email Anda untuk mendaftar di Tinode ({{.HostUrl}}).
+Anda menerima pesan ini karena seseorang menggunakan alamat email Anda untuk mendaftar di MDL Connect ({{.HostUrl}}).
 
 Klik tautan {{.HostUrl}}#cred?method=email&code={{.Code}}&token={{.Token}} untuk mengonfirmasi atau buka {{.HostUrl}}#cred?what=email
 dan masukkan kode berikut:
@@ -54,9 +54,9 @@ dan masukkan kode berikut:
 
 Anda mungkin perlu memasukkan nama pengguna dan kata sandi.
 
-Jika Anda tidak mendaftar di Tinode, abaikan saja pesan ini.
+Jika Anda tidak mendaftar di MDL Connect, abaikan saja pesan ini.
 
-Tim Tinode
-https://tinode.co/
+Tim MDL Connect
+{{.HostUrl}}
 
 {{- end}}
