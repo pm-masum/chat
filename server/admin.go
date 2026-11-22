@@ -590,6 +590,12 @@ func adminStats(wrt http.ResponseWriter, _ *http.Request, _ *adminCaller) {
 		"channels":       "SELECT COUNT(*) FROM topics WHERE name LIKE 'grp%' AND state<>20 AND usebt",
 		"messages":       "SELECT COUNT(*) FROM messages WHERE delid=0",
 		"messages24h":    "SELECT COUNT(*) FROM messages WHERE delid=0 AND createdat > now() - interval '24 hours'",
+		"newGroups7d":    "SELECT COUNT(*) FROM topics WHERE name LIKE 'grp%' AND state<>20 AND createdat > now() - interval '7 days'",
+	}
+	if sysUid, _, err := ensureSystem(); err == nil {
+		queries["memberGroups"] = fmt.Sprintf(`SELECT COUNT(*) FROM topics t WHERE t.name LIKE 'grp%%' AND t.state<>20
+			AND t.owner<>%d AND NOT EXISTS(SELECT 1 FROM auth a WHERE a.userid=t.owner AND a.authlvl=%d)`,
+			store.DecodeUid(sysUid), int(auth.LevelRoot))
 	}
 	for key, q := range queries {
 		var n int64
@@ -744,18 +750,42 @@ func adminGroups(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 	case "channel":
 		where = append(where, "t.usebt")
 	}
-	_, sysChan, _ := ensureSystem()
+	sysUid, sysChan, _ := ensureSystem()
+	// Who created the group: the official account or a root admin ("admin") vs. a regular member.
+	// The system id is a server-side integer, inlined so that the COUNT query does not get an unused parameter.
+	byAdmin := fmt.Sprintf("(t.owner=%d OR EXISTS(SELECT 1 FROM auth a WHERE a.userid=t.owner AND a.authlvl=%d))",
+		store.DecodeUid(sysUid), int(auth.LevelRoot))
+	switch req.URL.Query().Get("origin") {
+	case "member":
+		where = append(where, "NOT "+byAdmin)
+	case "admin":
+		where = append(where, byAdmin)
+	}
 	cond := strings.Join(where, " AND ")
+
+	order := "t.touchedat DESC NULLS LAST"
+	switch req.URL.Query().Get("sort") {
+	case "newest":
+		order = "t.createdat DESC"
+	case "members":
+		order = "members DESC, t.touchedat DESC NULLS LAST"
+	case "messages":
+		order = "t.seqid DESC"
+	case "name":
+		order = "LOWER(t.public->>'fn')"
+	}
 
 	var total int64
 	db.QueryRow(ctx, "SELECT COUNT(*) FROM topics t WHERE "+cond, args...).Scan(&total)
 
 	args = append(args, limit, offset)
 	rows, err := db.Query(ctx, `SELECT t.name, t.createdat, t.touchedat, t.usebt, t.owner, t.seqid, t.state, t.public, t.access,
-		(SELECT COUNT(*) FROM subscriptions s WHERE s.topic=t.name AND s.deletedat IS NULL),
+		(SELECT COUNT(*) FROM subscriptions s WHERE s.topic=t.name AND s.deletedat IS NULL) AS members,
 		(SELECT COUNT(*) FROM subscriptions s WHERE s.topic='chn' || substr(t.name, 4) AND s.deletedat IS NULL),
-		(SELECT u.public->>'fn' FROM users u WHERE u.id=t.owner)
-		FROM topics t WHERE `+cond+fmt.Sprintf(" ORDER BY t.touchedat DESC NULLS LAST LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
+		(SELECT u.public->>'fn' FROM users u WHERE u.id=t.owner),
+		(SELECT a.uname FROM auth a WHERE a.userid=t.owner AND a.scheme='basic' LIMIT 1),
+		`+byAdmin+`
+		FROM topics t WHERE `+cond+fmt.Sprintf(" ORDER BY %s LIMIT $%d OFFSET $%d", order, len(args)-1, len(args)), args...)
 	if err != nil {
 		writeErr(wrt, http.StatusInternalServerError, err)
 		return
@@ -772,13 +802,24 @@ func adminGroups(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 		var seq, state int
 		var public, access []byte
 		var members, readers int64
-		var ownerName *string
+		var ownerName, ownerLogin *string
+		var adminMade bool
 		if err := rows.Scan(&name, &created, &touched, &isChan, &owner, &seq, &state, &public, &access,
-			&members, &readers, &ownerName); err != nil {
+			&members, &readers, &ownerName, &ownerLogin, &adminMade); err != nil {
 			logs.Warn.Println("admin: groups scan", err)
 			continue
 		}
+		origin := "member"
+		if name == sysChan {
+			origin = "official"
+		} else if adminMade {
+			origin = "admin"
+		}
+		var defacs struct{ Auth string }
+		json.Unmarshal(access, &defacs)
 		g := map[string]any{
+			"origin":   origin,
+			"private":  defacs.Auth == "N",
 			"id":       name,
 			"created":  created,
 			"channel":  isChan,
@@ -796,6 +837,9 @@ func adminGroups(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 		}
 		if ownerName != nil {
 			g["ownerName"] = *ownerName
+		}
+		if ownerLogin != nil {
+			g["ownerLogin"] = strings.TrimPrefix(*ownerLogin, "basic:")
 		}
 		groups = append(groups, g)
 	}
