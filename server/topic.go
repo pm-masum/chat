@@ -2981,6 +2981,27 @@ func (t *Topic) replyGetTags(sess *Session, asUid types.Uid, msg *ClientComMessa
 		return nil
 	}
 
+	if t.cat == types.TopicCatP2P && globals.aliasTagNS != "" {
+		// P2P: expose only the peer's public "mdl..." ID (alias tag), nothing else.
+		var aliasTags []string
+		if peer, err := store.Users.Get(t.p2pOtherUser(asUid)); err == nil && peer != nil {
+			aliasTags = filterTags(peer.Tags, map[string]bool{globals.aliasTagNS: true})
+		}
+		if len(aliasTags) > 0 {
+			sess.queueOut(&ServerComMessage{
+				Meta: &MsgServerMeta{
+					Id:        msg.Id,
+					Topic:     t.original(asUid),
+					Timestamp: &now,
+					Tags:      aliasTags,
+				},
+			})
+		} else {
+			sess.queueOut(NoContentParamsReply(msg, now, map[string]string{"what": "tags"}))
+		}
+		return nil
+	}
+
 	if t.cat != types.TopicCatMe && t.cat != types.TopicCatGrp {
 		sess.queueOut(ErrOperationNotAllowedReply(msg, now))
 		return errors.New("invalid topic category for getting tags")
@@ -3031,6 +3052,13 @@ func (t *Topic) replySetTags(sess *Session, asUid types.Uid, msg *ClientComMessa
 	if !restrictedTagsEqual(t.tags, tags, globals.immutableTagNS) {
 		sess.queueOut(ErrPermissionDeniedReply(msg, now))
 		return errors.New("attempt to mutate restricted tags")
+	}
+
+	// The user's "mdl..." ID lives in the alias tag and is assigned by the server: users cannot change it.
+	if t.cat == types.TopicCatMe && sess.authLvl != auth.LevelRoot &&
+		!restrictedTagsEqual(t.tags, tags, map[string]bool{globals.aliasTagNS: true}) {
+		sess.queueOut(ErrPermissionDeniedReply(msg, now))
+		return errors.New("attempt to change user ID alias")
 	}
 
 	if hasDuplicateNamespaceTags(tags, globals.aliasTagNS) {

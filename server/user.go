@@ -3,6 +3,7 @@ package main
 import (
 	"container/heap"
 	"math/rand"
+	"strings"
 	"time"
 
 	"slices"
@@ -126,6 +127,23 @@ func replyCreateUser(s *Session, msg *ClientComMessage, rec *auth.Rec) {
 		if !isNullValue(msg.Acc.Desc.Private) {
 			private = msg.Acc.Desc.Private
 		}
+	}
+
+	// Assign the public "mdl..." user ID (stored as the alias tag). Any client-supplied alias is dropped.
+	if globals.aliasTagNS != "" {
+		var tags types.StringSlice
+		for _, tag := range user.Tags {
+			if !strings.HasPrefix(tag, globals.aliasTagNS+":") {
+				tags = append(tags, tag)
+			}
+		}
+		aliasTag, err := generateUserIdAlias()
+		if err != nil {
+			logs.Warn.Println("create user: failed to generate user ID", err, "sid=", s.sid)
+			s.queueOut(ErrUnknown(msg.Id, "", msg.Timestamp))
+			return
+		}
+		user.Tags = append(tags, aliasTag)
 	}
 
 	// Create user record in the database.

@@ -3,6 +3,7 @@
 package main
 
 import (
+	crand "crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -930,4 +931,39 @@ func isRoutableIP(ipStr string) bool {
 		}
 	}
 	return true
+}
+
+// MDL Connect: every user gets a public ID "mdl" + 8 random digits, stored as the
+// user's unique alias tag (e.g. "alias:mdl48213907"). It is assigned by the server
+// at signup and cannot be changed by the user.
+const userIdPrefix = "mdl"
+
+// generateUserIdAlias returns a new unused alias tag "alias:mdlNNNNNNNN".
+func generateUserIdAlias() (string, error) {
+	if globals.aliasTagNS == "" {
+		return "", errors.New("alias tag namespace is not configured")
+	}
+	buf := make([]byte, 8)
+	for attempt := 0; attempt < 20; attempt++ {
+		if _, err := crand.Read(buf); err != nil {
+			return "", err
+		}
+		digits := make([]byte, 8)
+		for i, b := range buf {
+			digits[i] = '0' + b%10
+		}
+		if digits[0] == '0' {
+			// Avoid leading zeros so the number reads naturally.
+			digits[0] = '1' + buf[0]%9
+		}
+		tag := globals.aliasTagNS + ":" + userIdPrefix + string(digits)
+		found, err := store.Users.FindOne(tag)
+		if err != nil {
+			return "", err
+		}
+		if found == "" {
+			return tag, nil
+		}
+	}
+	return "", errors.New("failed to generate a unique user ID")
 }
