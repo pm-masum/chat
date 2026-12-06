@@ -1053,7 +1053,7 @@ func nameSearch(caller types.Uid, query string, activeOnly bool) []types.Subscri
 		args = append(args, "%"+like.Replace(w)+"%", w)
 		p, e := len(args)-1, len(args)
 		where = append(where, fmt.Sprintf(`(COALESCE(u.public->>'fn','') ILIKE $%d
-			OR EXISTS (SELECT 1 FROM auth a WHERE a.userid=u.id AND a.scheme='basic' AND a.uname=$%d)
+			OR EXISTS (SELECT 1 FROM auth a WHERE a.userid=u.id AND a.scheme='basic' AND a.uname='basic:' || $%d)
 			OR COALESCE(u.tags::jsonb, '[]'::jsonb) ? ('alias:' || $%d))`, p, e, e))
 	}
 	rows, err := db.Query(ctx, `SELECT u.id, u.createdat, u.updatedat, u.access, u.public, u.trusted
@@ -1100,4 +1100,95 @@ func addNameMatches(subs, more []types.Subscription) []types.Subscription {
 		}
 	}
 	return subs
+}
+
+/******************************************************************************
+ * Sign in with a phone number.
+ *****************************************************************************/
+
+var phoneLoginPattern = regexp.MustCompile(`^\+?[0-9(][0-9 ()\-]{8,20}$`)
+
+// phoneLoginSecret: a basic-auth secret "login:password" whose login is a phone number is
+// rewritten to the login of the member with that phone. A real login equal to the text wins.
+func phoneLoginSecret(secret []byte) []byte {
+	i := strings.IndexByte(string(secret), ':')
+	if i <= 0 {
+		return secret
+	}
+	login, password := strings.TrimSpace(string(secret[:i])), secret[i+1:]
+	if !phoneLoginPattern.MatchString(login) {
+		return secret
+	}
+	key := phoneKey(login)
+	if key == "" {
+		return secret
+	}
+	db, err := adminDB()
+	if err != nil {
+		return secret
+	}
+	ctx, cancel := dbCtx()
+	defer cancel()
+
+	var exists bool
+	// Logins are stored with their scheme: "basic:alice".
+	if db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM auth WHERE scheme='basic' AND uname='basic:' || $1)`,
+		strings.ToLower(login)).Scan(&exists) == nil && exists {
+		return secret
+	}
+	rows, err := db.Query(ctx, `SELECT DISTINCT a.uname, c.done FROM credentials c
+		JOIN auth a ON a.userid=c.userid AND a.scheme='basic'
+		JOIN users u ON u.id=c.userid
+		WHERE c.method='tel' AND c.deletedat IS NULL AND u.state=0
+		AND RIGHT(regexp_replace(c.value, '\D', '', 'g'), 10)=$1`, key)
+	if err != nil {
+		logs.Warn.Println("login: phone lookup", err)
+		return secret
+	}
+	defer rows.Close()
+	var confirmed, pending []string
+	for rows.Next() {
+		var uname string
+		var done bool
+		if rows.Scan(&uname, &done) != nil {
+			continue
+		}
+		if done {
+			confirmed = append(confirmed, uname)
+		} else {
+			pending = append(pending, uname)
+		}
+	}
+	// Only an unambiguous match is used: a confirmed phone first, else a single pending one.
+	var uname string
+	if len(confirmed) == 1 {
+		uname = confirmed[0]
+	} else if len(confirmed) == 0 && len(pending) == 1 {
+		uname = pending[0]
+	} else {
+		return secret
+	}
+	return append([]byte(strings.TrimPrefix(uname, "basic:")+":"), password...)
+}
+
+// legacyPhoneExempt: accounts made while email was the required credential (a confirmed email
+// and no phone at all) are not stopped at sign-in to confirm a phone; they can add one later.
+func legacyPhoneExempt(uid types.Uid, missing []string) []string {
+	if !slices.Contains(missing, "tel") {
+		return missing
+	}
+	db, err := adminDB()
+	if err != nil {
+		return missing
+	}
+	ctx, cancel := dbCtx()
+	defer cancel()
+	var hasTel, hasEmail bool
+	if db.QueryRow(ctx, `SELECT
+		EXISTS (SELECT 1 FROM credentials WHERE userid=$1 AND method='tel' AND deletedat IS NULL),
+		EXISTS (SELECT 1 FROM credentials WHERE userid=$1 AND method='email' AND done AND deletedat IS NULL)`,
+		store.DecodeUid(uid)).Scan(&hasTel, &hasEmail) != nil || hasTel || !hasEmail {
+		return missing
+	}
+	return slices.DeleteFunc(slices.Clone(missing), func(m string) bool { return m == "tel" })
 }
