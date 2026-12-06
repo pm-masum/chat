@@ -38,6 +38,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/tinode/chat/server/logs"
@@ -968,7 +970,7 @@ func (t *Topic) checkMemberChange(asUid, target types.Uid, hostMode, modeGiven t
 	if isNew && !t.accessAuth.IsJoiner() && !hostMode.IsAdmin() {
 		return errors.New("only the owner and admins can add people to a private group")
 	}
-	if !isNew && (current.modeGiven&current.modeWant).IsAdmin() &&
+	if !isNew && (current.modeGiven & current.modeWant).IsAdmin() &&
 		modeGiven != types.ModeUnset && modeGiven != current.modeGiven {
 		return errors.New("only the owner can change an admin's rights")
 	}
@@ -982,4 +984,104 @@ func (t *Topic) checkMemberChange(asUid, target types.Uid, hostMode, modeGiven t
 		}
 	}
 	return nil
+}
+
+/******************************************************************************
+ * People search by name or login.
+ *****************************************************************************/
+
+// searchWords: the free-text words of a 'fnd' query. Plain words and the values of alias:/basic:
+// terms count; other tagged terms (email:, tel:) are matched by the tag search already.
+func searchWords(query string) []string {
+	words := []string{}
+	for _, term := range strings.FieldsFunc(query, func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+		if i := strings.IndexByte(term, ':'); i >= 0 {
+			prefix := strings.ToLower(term[:i])
+			if prefix != "alias" && prefix != "basic" {
+				continue
+			}
+			term = term[i+1:]
+		}
+		term = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(term), "@"))
+		if utf8.RuneCountInString(term) >= 2 && !slices.Contains(words, term) {
+			words = append(words, term)
+		}
+		if len(words) == 5 {
+			break
+		}
+	}
+	return words
+}
+
+// nameSearch finds active members whose full name contains every word of the query, or whose
+// login or public ID equals it. Tinode's own search only matches tags, so names were not found.
+func nameSearch(caller types.Uid, query string, activeOnly bool) []types.Subscription {
+	words := searchWords(query)
+	if len(words) == 0 {
+		return nil
+	}
+	db, err := adminDB()
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := dbCtx()
+	defer cancel()
+
+	args := []any{store.DecodeUid(caller), store.DecodeUid(systemUid())}
+	where := []string{"u.id<>$1", "u.id<>$2"}
+	if activeOnly {
+		where = append(where, "u.state=0")
+	}
+	like := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	for _, w := range words {
+		args = append(args, "%"+like.Replace(w)+"%", w)
+		p, e := len(args)-1, len(args)
+		where = append(where, fmt.Sprintf(`(COALESCE(u.public->>'fn','') ILIKE $%d
+			OR EXISTS (SELECT 1 FROM auth a WHERE a.userid=u.id AND a.scheme='basic' AND a.uname=$%d)
+			OR COALESCE(u.tags::jsonb, '[]'::jsonb) ? ('alias:' || $%d))`, p, e, e))
+	}
+	rows, err := db.Query(ctx, `SELECT u.id, u.createdat, u.updatedat, u.access, u.public, u.trusted
+		FROM users u WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY LOWER(u.public->>'fn') LIMIT 30`, args...)
+	if err != nil {
+		logs.Warn.Println("fnd: name search", err)
+		return nil
+	}
+	defer rows.Close()
+	var subs []types.Subscription
+	for rows.Next() {
+		var id int64
+		var sub types.Subscription
+		var access types.DefaultAccess
+		var public, trusted []byte
+		if err := rows.Scan(&id, &sub.CreatedAt, &sub.UpdatedAt, &access, &public, &trusted); err != nil {
+			logs.Warn.Println("fnd: name search scan", err)
+			continue
+		}
+		sub.Topic = store.EncodeUid(id).UserId()
+		sub.SetPublic(jsonOrNil(public))
+		sub.SetTrusted(jsonOrNil(trusted))
+		sub.SetDefaultAccess(access.Auth, access.Anon)
+		sub.ModeGiven = types.ModeUnset
+		sub.ModeWant = types.ModeUnset
+		subs = append(subs, sub)
+	}
+	return subs
+}
+
+// addNameMatches appends name matches not already found by tags.
+func addNameMatches(subs, more []types.Subscription) []types.Subscription {
+	if len(more) == 0 {
+		return subs
+	}
+	seen := map[string]bool{}
+	for _, s := range subs {
+		seen[s.Topic] = true
+	}
+	for _, s := range more {
+		if !seen[s.Topic] {
+			subs = append(subs, s)
+		}
+	}
+	return subs
 }

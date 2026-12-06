@@ -2626,6 +2626,8 @@ func (t *Topic) replyGetSub(sess *Session, asUid types.Uid, authLevel auth.Level
 						sess.queueOut(decodeStoreErrorExplicitTs(err, id, msg.Original, now, incomingReqTs, nil))
 						return err
 					}
+					// Members are also found by name or login.
+					subs = addNameMatches(subs, nameSearch(asUid, query, sess.authLvl != auth.LevelRoot))
 				}
 			}
 		}
@@ -3535,7 +3537,7 @@ func (t *Topic) replyDelSub(sess *Session, asUid types.Uid, msg *ClientComMessag
 	// Check if the user being ejected is the owner.
 	if (pud.modeGiven & pud.modeWant).IsOwner() {
 		err = errors.New("del.sub: cannot evict topic owner")
-	} else if t.cat == types.TopicCatGrp && t.owner != asUid && (pud.modeGiven&pud.modeWant).IsAdmin() {
+	} else if t.cat == types.TopicCatGrp && t.owner != asUid && (pud.modeGiven & pud.modeWant).IsAdmin() {
 		// MDL Connect: only the owner can remove an admin.
 		err = errors.New("del.sub: only the owner can remove an admin")
 	} else if !pud.modeWant.IsJoiner() {
