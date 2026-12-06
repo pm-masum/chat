@@ -41,6 +41,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/tinode/chat/server/logs"
 	"github.com/tinode/chat/server/store"
@@ -483,12 +484,21 @@ func phoneKey(phone string) string {
 	return digits
 }
 
+var mdlIDPattern = regexp.MustCompile(`^mdl[0-9]{4,12}$`)
+
 // sysLookup tells whether a phone number belongs to a member, like "on WhatsApp" in a contact.
 // Only confirmed phone numbers of active accounts count.
 func sysLookup(wrt http.ResponseWriter, req *http.Request, caller *adminCaller) {
 	phone := req.URL.Query().Get("phone")
+	// Or the public member ID, "mdl" + digits.
+	mdlID := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(req.URL.Query().Get("id"), "@")))
 	key := phoneKey(phone)
-	if key == "" {
+	if mdlID != "" {
+		if !mdlIDPattern.MatchString(mdlID) {
+			writeErr(wrt, http.StatusBadRequest, errors.New("member ID expected, like mdl12345678"))
+			return
+		}
+	} else if key == "" {
 		writeErr(wrt, http.StatusBadRequest, errors.New("phone number expected"))
 		return
 	}
@@ -500,11 +510,17 @@ func sysLookup(wrt http.ResponseWriter, req *http.Request, caller *adminCaller) 
 	ctx, cancel := dbCtx()
 	defer cancel()
 
-	rows, err := db.Query(ctx, `SELECT u.id, u.public, u.trusted,
-		(SELECT t FROM json_array_elements_text(COALESCE(u.tags, '[]'::json)) t WHERE t LIKE 'alias:%' LIMIT 1)
-		FROM credentials c JOIN users u ON u.id=c.userid
-		WHERE c.method='tel' AND c.done AND c.deletedat IS NULL AND u.state=0
-		AND RIGHT(regexp_replace(c.value, '\D', '', 'g'), 10)=$1 LIMIT 5`, key)
+	const columns = `SELECT u.id, u.public, u.trusted,
+		(SELECT t FROM json_array_elements_text(COALESCE(u.tags, '[]'::json)) t WHERE t LIKE 'alias:%' LIMIT 1)`
+	var rows pgx.Rows
+	if mdlID != "" {
+		rows, err = db.Query(ctx, columns+` FROM users u
+			WHERE u.state=0 AND COALESCE(u.tags::jsonb, '[]'::jsonb) ? ('alias:' || $1) LIMIT 1`, mdlID)
+	} else {
+		rows, err = db.Query(ctx, columns+` FROM credentials c JOIN users u ON u.id=c.userid
+			WHERE c.method='tel' AND c.done AND c.deletedat IS NULL AND u.state=0
+			AND RIGHT(regexp_replace(c.value, '\D', '', 'g'), 10)=$1 LIMIT 5`, key)
+	}
 	if err != nil {
 		writeErr(wrt, http.StatusInternalServerError, err)
 		return
@@ -531,7 +547,7 @@ func sysLookup(wrt http.ResponseWriter, req *http.Request, caller *adminCaller) 
 		}
 		users = append(users, u)
 	}
-	writeJSON(wrt, http.StatusOK, map[string]any{"phone": phone, "registered": len(users) > 0, "users": users})
+	writeJSON(wrt, http.StatusOK, map[string]any{"phone": phone, "id": mdlID, "registered": len(users) > 0, "users": users})
 }
 
 /******************************************************************************

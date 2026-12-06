@@ -596,7 +596,8 @@ func largeFileRunGarbageCollection(period time.Duration, blockSize int) chan<- b
 		for {
 			select {
 			case <-gcTicker:
-				if err := store.Files.DeleteUnused(time.Now().Add(-time.Hour), blockSize); err != nil {
+				// Stored times are UTC: a local-time cutoff on a non-UTC host deleted fresh uploads.
+				if err := store.Files.DeleteUnused(time.Now().UTC().Add(-time.Hour), blockSize); err != nil {
 					logs.Warn.Println("media gc:", err)
 				}
 			case <-stop:
