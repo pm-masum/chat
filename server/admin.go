@@ -389,6 +389,16 @@ func adminHandler(apiPath string) http.HandlerFunc {
 }
 
 func serveAdmin(wrt http.ResponseWriter, req *http.Request, apiPath string) {
+	// The branch list is needed by the sign-up form, before the user has an account.
+	if req.Method == http.MethodGet && strings.Trim(strings.TrimPrefix(req.URL.Path, apiPath), "/") == "v0/sys/branches" {
+		if isValid, _ := checkAPIKey(getAPIKey(req)); !isValid {
+			writeErr(wrt, http.StatusUnauthorized, types.ErrPermissionDenied)
+			return
+		}
+		sysBranches(wrt, req)
+		return
+	}
+
 	caller, err := adminAuthenticate(req)
 	if err != nil {
 		writeErr(wrt, http.StatusUnauthorized, err)
@@ -410,6 +420,8 @@ func serveAdmin(wrt http.ResponseWriter, req *http.Request, apiPath string) {
 			sysInfo(wrt, caller)
 		case "admins":
 			sysTopicAdmins(wrt, req, caller)
+		case "lookup":
+			sysLookup(wrt, req, caller)
 		default:
 			writeErr(wrt, http.StatusNotFound, errors.New("not found"))
 		}
@@ -430,12 +442,18 @@ func serveAdmin(wrt http.ResponseWriter, req *http.Request, apiPath string) {
 			"members":    adminMembers,
 			"usergroups": adminUserGroups,
 			"broadcasts": adminBroadcasts,
+			"branches":   adminBranches,
+			"branch":     adminBranch,
+			"audience":   adminAudience,
+			"messages":   adminMessages,
 		},
 		http.MethodPost: {
 			"user":      adminUserAction,
 			"group":     adminGroupAction,
 			"broadcast": adminBroadcast,
 			"channel":   adminChannelAction,
+			"branch":    adminBranchAction,
+			"message":   adminMessageAction,
 		},
 	}
 	if h, ok := routes[req.Method][action]; ok {
@@ -462,6 +480,7 @@ func sysInfo(wrt http.ResponseWriter, caller *adminCaller) {
 		return
 	}
 	ensureFollower(caller.uid, sysUid, channel)
+	syncAutoGroupsAsync(caller.uid)
 	writeJSON(wrt, http.StatusOK, map[string]any{
 		"user":    sysUid.UserId(),
 		"channel": types.GrpToChn(channel),
@@ -471,14 +490,19 @@ func sysInfo(wrt http.ResponseWriter, caller *adminCaller) {
 }
 
 // ensureFollower subscribes the user to the official channel unless already subscribed.
-// Users may mute the channel, but cannot leave it.
+// Users can neither leave nor mute the channel.
 func ensureFollower(uid, sysUid types.Uid, channel string) {
 	if uid.IsZero() || uid == sysUid {
 		return
 	}
 	chn := types.GrpToChn(channel)
-	if sub, err := store.Subs.Get(chn, uid, false); err == nil && sub != nil {
-		return
+	sub := map[string]any{"topic": chn}
+	if s, err := store.Subs.Get(chn, uid, false); err == nil && s != nil {
+		if s.ModeWant.IsPresencer() {
+			return
+		}
+		// The channel was muted earlier: official notices cannot be muted, turn notifications back on.
+		sub["set"] = map[string]any{"sub": map[string]any{"mode": (s.ModeWant | types.ModePres).String()}}
 	}
 	cl, err := newInternalClient(sysUid)
 	if err != nil {
@@ -486,7 +510,7 @@ func ensureFollower(uid, sysUid types.Uid, channel string) {
 		return
 	}
 	defer cl.close()
-	if _, err := cl.call(map[string]any{"sub": map[string]any{"topic": chn}}, uid); err != nil {
+	if _, err := cl.call(map[string]any{"sub": sub}, uid); err != nil {
 		logs.Warn.Println("admin: follow channel", uid.UserId(), err)
 		return
 	}
@@ -661,6 +685,22 @@ func adminUsers(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 	case "verified":
 		where = append(where, "(u.trusted->>'verified')='true'")
 	}
+	// Organisation filters: designation ("none" = not set), branch number, district.
+	switch d := req.URL.Query().Get("designation"); {
+	case d == "none":
+		where = append(where, "COALESCE("+sqlOrgDesignation+", '')=''")
+	case validDesignation(d):
+		args = append(args, d)
+		where = append(where, fmt.Sprintf("%s=$%d", sqlOrgDesignation, len(args)))
+	}
+	if b := strings.TrimSpace(req.URL.Query().Get("branch")); b != "" {
+		args = append(args, strings.ToLower(b))
+		where = append(where, fmt.Sprintf("%s=$%d", sqlOrgBranch, len(args)))
+	}
+	if d := strings.TrimSpace(req.URL.Query().Get("district")); d != "" {
+		args = append(args, strings.ToLower(d))
+		where = append(where, fmt.Sprintf("%s=$%d", sqlOrgDistrict, len(args)))
+	}
 	if sys := systemUid(); !sys.IsZero() {
 		args = append(args, store.DecodeUid(sys))
 		where = append(where, fmt.Sprintf("u.id<>$%d", len(args)))
@@ -779,7 +819,7 @@ func adminGroups(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 	db.QueryRow(ctx, "SELECT COUNT(*) FROM topics t WHERE "+cond, args...).Scan(&total)
 
 	args = append(args, limit, offset)
-	rows, err := db.Query(ctx, `SELECT t.name, t.createdat, t.touchedat, t.usebt, t.owner, t.seqid, t.state, t.public, t.access,
+	rows, err := db.Query(ctx, `SELECT t.name, t.createdat, t.touchedat, t.usebt, t.owner, t.seqid, t.state, t.public, t.access, t.trusted,
 		(SELECT COUNT(*) FROM subscriptions s WHERE s.topic=t.name AND s.deletedat IS NULL) AS members,
 		(SELECT COUNT(*) FROM subscriptions s WHERE s.topic='chn' || substr(t.name, 4) AND s.deletedat IS NULL),
 		(SELECT u.public->>'fn' FROM users u WHERE u.id=t.owner),
@@ -800,11 +840,11 @@ func adminGroups(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 		var isChan bool
 		var owner int64
 		var seq, state int
-		var public, access []byte
+		var public, access, trusted []byte
 		var members, readers int64
 		var ownerName, ownerLogin *string
 		var adminMade bool
-		if err := rows.Scan(&name, &created, &touched, &isChan, &owner, &seq, &state, &public, &access,
+		if err := rows.Scan(&name, &created, &touched, &isChan, &owner, &seq, &state, &public, &access, &trusted,
 			&members, &readers, &ownerName, &ownerLogin, &adminMade); err != nil {
 			logs.Warn.Println("admin: groups scan", err)
 			continue
@@ -817,7 +857,9 @@ func adminGroups(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 		}
 		var defacs struct{ Auth string }
 		json.Unmarshal(access, &defacs)
+		tr := jsonOrNil(trusted)
 		g := map[string]any{
+			"official": name == sysChan || trustedFlag(tr, "official"),
 			"origin":   origin,
 			"private":  defacs.Auth == "N",
 			"id":       name,
@@ -831,6 +873,9 @@ func adminGroups(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 			"members":  members,
 			"readers":  readers,
 			"system":   name == sysChan,
+		}
+		if m, ok := tr.(map[string]any); ok && m["autoadd"] != nil {
+			g["autoadd"] = m["autoadd"]
 		}
 		if touched != nil {
 			g["touched"] = *touched
@@ -1037,6 +1082,8 @@ func adminUserAction(wrt http.ResponseWriter, req *http.Request, caller *adminCa
 	var body struct {
 		User   string `json:"user"`
 		Action string `json:"action"`
+		// Work details for the "org" action.
+		Org map[string]string `json:"org"`
 	}
 	if err := decodeBody(req, &body); err != nil {
 		writeErr(wrt, http.StatusBadRequest, err)
@@ -1100,6 +1147,35 @@ func adminUserAction(wrt http.ResponseWriter, req *http.Request, caller *adminCa
 			err = setTrusted("staff", true)
 		} else {
 			err = setTrusted("staff", nullValue)
+		}
+	case "org":
+		org := map[string]any{}
+		for _, key := range []string{"branch", "designation", "district", "thana"} {
+			val := strings.TrimSpace(body.Org[key])
+			if key == "designation" && val != "" && !validDesignation(val) {
+				err = errors.New("unknown designation")
+				break
+			}
+			if r := []rune(val); len(r) > 64 {
+				val = string(r[:64])
+			}
+			if val == "" {
+				org[key] = nullValue
+			} else {
+				org[key] = val
+			}
+		}
+		if err == nil {
+			me := "me"
+			if _, err = cl.call(map[string]any{"sub": map[string]any{"topic": me}}, uid); err == nil {
+				_, err = cl.call(map[string]any{"set": map[string]any{"topic": me,
+					"desc": map[string]any{"public": map[string]any{"org": org}}}}, uid)
+				cl.leave(me, uid)
+			}
+		}
+		if err == nil {
+			// New designation may qualify the member for auto-add groups.
+			syncAutoGroupsAsync(uid)
 		}
 	case "make-root":
 		err = setAuthLevel(auth.LevelRoot)
@@ -1171,6 +1247,11 @@ func adminGroupAction(wrt http.ResponseWriter, req *http.Request, caller *adminC
 		Note    string   `json:"note"`
 		Channel bool     `json:"channel"`
 		Private bool     `json:"private"`
+		// Official group: members cannot mute it.
+		Official bool `json:"official"`
+		// Members selected by designation; with AutoAdd people who match later are added too.
+		Audience *orgAudience `json:"audience"`
+		AutoAdd  bool         `json:"autoAdd"`
 	}
 	if err := decodeBody(req, &body); err != nil {
 		writeErr(wrt, http.StatusBadRequest, err)
@@ -1191,6 +1272,28 @@ func adminGroupAction(wrt http.ResponseWriter, req *http.Request, caller *adminC
 		return
 	}
 	defer cl.close()
+
+	if body.Audience != nil {
+		body.Audience.clean()
+	}
+	// People matching the designation audience.
+	audience := []string{}
+	if body.Audience != nil && !body.Audience.empty() {
+		db, e := adminDB()
+		if e == nil {
+			audience, e = audienceUsers(db, body.Audience)
+		}
+		if e != nil {
+			writeErr(wrt, http.StatusInternalServerError, e)
+			return
+		}
+	}
+	autoAddRule := func() any {
+		if body.AutoAdd && body.Audience != nil && !body.Audience.empty() {
+			return body.Audience
+		}
+		return nullValue
+	}
 
 	result := map[string]any{"ok": true}
 	switch body.Action {
@@ -1222,16 +1325,76 @@ func adminGroupAction(wrt http.ResponseWriter, req *http.Request, caller *adminC
 		topic := ctrl.Topic
 		result["topic"] = topic
 		invite := append([]string{sysUid.UserId()}, body.Users...)
+		seen := map[string]bool{caller.uid.UserId(): true}
+		for _, u := range audience {
+			invite = append(invite, u)
+		}
+		added := 0
 		for _, u := range invite {
+			if seen[u] {
+				continue
+			}
+			seen[u] = true
 			mode := adminRoleModes["member"]
 			if u == sysUid.UserId() {
 				mode = sysGroupMode
 			}
 			if e := applyRole(cl, topic, caller.uid, u, mode); e != nil {
 				logs.Warn.Println("admin: invite failed", topic, u, e)
+			} else if u != sysUid.UserId() {
+				added++
+			}
+		}
+		result["added"] = added
+		trusted := map[string]any{}
+		if body.Official {
+			trusted["official"] = true
+		}
+		if rule := autoAddRule(); rule != nullValue {
+			trusted["autoadd"] = rule
+		}
+		if len(trusted) > 0 {
+			if _, e := cl.call(map[string]any{"set": map[string]any{"topic": topic,
+				"desc": map[string]any{"trusted": trusted}}}, caller.uid); e != nil {
+				logs.Warn.Println("admin: group rules failed", topic, e)
 			}
 		}
 		cl.leave(topic, caller.uid)
+
+	case "privacy":
+		// Public: anyone signed in can find and join. Private: invite only.
+		auth := adminRoleModes["member"]
+		if body.Private {
+			auth = "N"
+		}
+		err = withGroupAsOwner(cl, body.Topic, func(owner types.Uid) error {
+			_, e := cl.call(map[string]any{"set": map[string]any{"topic": body.Topic,
+				"desc": map[string]any{"defacs": map[string]any{"auth": auth, "anon": "N"}}}}, owner)
+			return e
+		})
+
+	case "official":
+		if body.Topic == sysChan {
+			err = errors.New("the official channel is always official")
+			break
+		}
+		var val any = nullValue
+		if body.Official {
+			val = true
+		}
+		err = setGroupTrusted(cl, body.Topic, map[string]any{"official": val})
+
+	case "audience":
+		// Add everyone matching the designations now and optionally keep adding new matches.
+		if body.Topic == sysChan {
+			err = errors.New("everyone already follows the official channel")
+			break
+		}
+		if len(audience) > 0 {
+			result["failed"] = addUsersAsOwner(cl, body.Topic, audience, adminRoleModes["member"])
+		}
+		result["matched"] = len(audience)
+		err = setGroupTrusted(cl, body.Topic, map[string]any{"autoadd": autoAddRule()})
 
 	case "delete":
 		if body.Topic == sysChan {

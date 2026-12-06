@@ -64,13 +64,16 @@ func (t *Topic) pushForData(fromUid types.Uid, data *MsgServerData, msgMarkedAsR
 		senderIsAdmin = fromMode.IsAdmin() || fromMode.IsOwner() || fromUid == systemUid()
 	}
 
+	// Members cannot mute official groups: they always get notified.
+	official := t.isOfficialTopic()
+
 	for uid, pud := range t.perUser {
 		online := pud.online
 		if uid == fromUid && online == 0 {
 			// Make sure the sender's devices receive a silent push.
 			online = 1
 		}
-		if online == 0 && !senderIsAdmin && notifyAdminsOnly(pud.private) {
+		if online == 0 && !official && !senderIsAdmin && notifyAdminsOnly(pud.private) {
 			// The user wants to be alerted only by admin messages: deliver a silent push
 			// which still updates the unread counter.
 			online = 1
@@ -78,7 +81,7 @@ func (t *Topic) pushForData(fromUid types.Uid, data *MsgServerData, msgMarkedAsR
 
 		// Send only to those who have notifications enabled.
 		mode := pud.modeWant & pud.modeGiven
-		if mode.IsPresencer() && mode.IsReader() && !pud.deleted && !pud.isChan {
+		if (mode.IsPresencer() || official) && mode.IsReader() && !pud.deleted && !pud.isChan {
 			receipt.To[uid] = push.Recipient{
 				// Number of attached sessions the data message will be delivered to.
 				// Push notifications sent to users with non-zero online sessions will be marked silent.
