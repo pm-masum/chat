@@ -60,8 +60,9 @@ const (
 
 // Member roles exposed in the admin console mapped to access modes.
 var adminRoleModes = map[string]string{
-	"admin":    "JRWPASD",
-	"member":   "JRWPS",
+	"admin":     "JRWPASD",
+	"moderator": "JRWPSD",
+	"member":    "JRWPS",
 	"readonly": "JRP",
 }
 
@@ -583,6 +584,8 @@ func roleFromModes(want, given string, owner bool) string {
 	switch {
 	case m.IsAdmin():
 		return "admin"
+	case m.IsDeleter() && m.IsWriter():
+		return "moderator"
 	case m.IsWriter():
 		return "member"
 	case m.IsReader():

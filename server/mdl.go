@@ -5,7 +5,7 @@
  *    MDL Connect organisation features, on top of admin.go:
  *
  *    - Member profile: public.org = {branch, designation, district, thana}.
- *      Designation is optional: team_leader | cashier | team_member.
+ *      Designation is optional: team_leader | cashier | team_member | other.
  *    - Branches managed by admins (table mdl_branches).
  *    - Phone lookup: tells whether a phone number belongs to a member.
  *    - Groups built from designations (optionally kept in sync: members who
@@ -46,7 +46,7 @@ import (
 )
 
 // Designations a member can pick in the profile.
-var orgDesignations = []string{"team_leader", "cashier", "team_member"}
+var orgDesignations = []string{"team_leader", "cashier", "team_member", "other"}
 
 func validDesignation(d string) bool {
 	return slices.Contains(orgDesignations, d)
@@ -194,6 +194,7 @@ func adminBranches(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 			(SELECT COUNT(*) FROM m WHERE m.branch=LOWER(b.number) AND m.designation='team_leader'),
 			(SELECT COUNT(*) FROM m WHERE m.branch=LOWER(b.number) AND m.designation='cashier'),
 			(SELECT COUNT(*) FROM m WHERE m.branch=LOWER(b.number) AND m.designation='team_member'),
+			(SELECT COUNT(*) FROM m WHERE m.branch=LOWER(b.number) AND m.designation='other'),
 			(SELECT COUNT(*) FROM m WHERE m.branch=LOWER(b.number) AND m.lastseen > now() - interval '7 days')
 		FROM mdl_branches b WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY b.district, b.thana, b.number`, args...)
@@ -203,8 +204,8 @@ func adminBranches(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 	}
 	list := []map[string]any{}
 	for rows.Next() {
-		var members, leaders, cashiers, teamMembers, active int64
-		b, err := scanBranch(rows, &members, &leaders, &cashiers, &teamMembers, &active)
+		var members, leaders, cashiers, teamMembers, others, active int64
+		b, err := scanBranch(rows, &members, &leaders, &cashiers, &teamMembers, &others, &active)
 		if err != nil {
 			logs.Warn.Println("admin: branches scan", err)
 			continue
@@ -214,7 +215,7 @@ func adminBranches(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 			"members":  members,
 			"active7d": active,
 			"designations": map[string]int64{
-				"team_leader": leaders, "cashier": cashiers, "team_member": teamMembers,
+				"team_leader": leaders, "cashier": cashiers, "team_member": teamMembers, "other": others,
 			},
 		})
 	}
@@ -273,14 +274,14 @@ func adminBranch(wrt http.ResponseWriter, req *http.Request, _ *adminCaller) {
 		(SELECT string_agg(c.method || ':' || c.value, ',') FROM credentials c WHERE c.userid=u.id AND c.deletedat IS NULL),
 		(SELECT COUNT(*) FROM messages m WHERE m."from"=u.id AND m.delid=0 AND m.createdat > now() - interval '30 days')
 		FROM users u WHERE u.state<>20 AND `+sqlOrgBranch+`=$1
-		ORDER BY CASE `+sqlOrgDesignation+` WHEN 'team_leader' THEN 0 WHEN 'cashier' THEN 1 WHEN 'team_member' THEN 2 ELSE 3 END,
+		ORDER BY CASE `+sqlOrgDesignation+` WHEN 'team_leader' THEN 0 WHEN 'cashier' THEN 1 WHEN 'team_member' THEN 2 WHEN 'other' THEN 3 ELSE 4 END,
 			LOWER(u.public->>'fn') LIMIT 2000`, key)
 	if err != nil {
 		writeErr(wrt, http.StatusInternalServerError, err)
 		return
 	}
 	members := []map[string]any{}
-	counts := map[string]int64{"team_leader": 0, "cashier": 0, "team_member": 0, "none": 0}
+	counts := map[string]int64{"team_leader": 0, "cashier": 0, "team_member": 0, "other": 0, "none": 0}
 	var active7d, messages30d int64
 	weekAgo := time.Now().Add(-7 * 24 * time.Hour)
 	for rows.Next() {
@@ -929,4 +930,56 @@ func adminMessageAction(wrt http.ResponseWriter, req *http.Request, _ *adminCall
 		return
 	}
 	writeJSON(wrt, http.StatusOK, map[string]any{"ok": true, "deleted": len(ranges)})
+}
+
+/******************************************************************************
+ * Group roles.
+ *
+ *   owner      O + everything
+ *   admin      JRWPASD  adds and removes people, approves, deletes posts
+ *   moderator  JRWPSD   deletes posts for everyone
+ *   member     JRWPS    (S lets members invite to public groups only)
+ *
+ *   - In a private group (members cannot join by themselves) only the owner and
+ *     admins can add people.
+ *   - Only the owner grants or revokes admin (A) and moderator (D) rights and
+ *     changes or removes admins.
+ *****************************************************************************/
+
+// Permission bits which only the owner may grant or revoke.
+const ownerOnlyBits = types.ModeApprove | types.ModeDelete
+
+// promotedBits: role bits (admin, moderator) newly given to a group member. Only the owner
+// can give them (checkMemberChange), so they need no consent from the member.
+func promotedBits(t *Topic, given, before types.AccessMode) types.AccessMode {
+	if t.cat != types.TopicCatGrp {
+		return 0
+	}
+	return given & ownerOnlyBits &^ before
+}
+
+// checkMemberChange validates an invite or a change of another member's access by asUid.
+func (t *Topic) checkMemberChange(asUid, target types.Uid, hostMode, modeGiven types.AccessMode) error {
+	if t.cat != types.TopicCatGrp || t.owner == asUid {
+		return nil
+	}
+	current, found := t.perUser[target]
+	isNew := !found || current.deleted
+	if isNew && !t.accessAuth.IsJoiner() && !hostMode.IsAdmin() {
+		return errors.New("only the owner and admins can add people to a private group")
+	}
+	if !isNew && (current.modeGiven&current.modeWant).IsAdmin() &&
+		modeGiven != types.ModeUnset && modeGiven != current.modeGiven {
+		return errors.New("only the owner can change an admin's rights")
+	}
+	if modeGiven != types.ModeUnset {
+		before := types.AccessMode(0)
+		if !isNew {
+			before = current.modeGiven & ownerOnlyBits
+		}
+		if modeGiven&ownerOnlyBits != before {
+			return errors.New("only the owner can make admins or moderators")
+		}
+	}
+	return nil
 }

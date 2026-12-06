@@ -2041,6 +2041,12 @@ func (t *Topic) anotherUserSub(sess *Session, asUid, target types.Uid, asChan bo
 		return nil, errors.New("attempt to transfer ownership by non-owner")
 	}
 
+	// MDL Connect role rules: who may add people and who may grant admin/moderator rights.
+	if err := t.checkMemberChange(asUid, target, hostMode, modeGiven); err != nil {
+		sess.queueOut(ErrPermissionDeniedReply(pkt, now))
+		return nil, err
+	}
+
 	// Access mode values as they were before this request was processed.
 	oldWant := types.ModeUnset
 	oldGiven := types.ModeUnset
@@ -2061,6 +2067,10 @@ func (t *Topic) anotherUserSub(sess *Session, asUid, target types.Uid, asChan bo
 			modeGiven = t.accessFor(auth.LevelAuth)
 			// Enable new subscription even if default is no joiner.
 			modeGiven |= types.ModeJoin
+			if t.cat == types.TopicCatGrp && !t.accessAuth.IsJoiner() {
+				// MDL Connect: people added to a private group become regular members.
+				modeGiven = types.ModeCPublic
+			}
 		}
 
 		var modeWant types.AccessMode
@@ -2091,6 +2101,8 @@ func (t *Topic) anotherUserSub(sess *Session, asUid, target types.Uid, asChan bo
 				modeWant = user.Access.Auth & modeGiven
 			}
 		}
+		// A group role (admin, moderator) given by the owner applies at once.
+		modeWant |= promotedBits(t, modeGiven, 0)
 
 		// Reject invitation: 'want' permissions have no 'J'.
 		if !modeWant.IsJoiner() {
@@ -2145,9 +2157,14 @@ func (t *Topic) anotherUserSub(sess *Session, asUid, target types.Uid, asChan bo
 				return nil, errors.New("cannot stip ownership or ban the owner")
 			}
 
-			// Save changed value to database
-			if err := store.Subs.Update(t.name, target,
-				map[string]any{"ModeGiven": modeGiven}); err != nil {
+			// Save changed value to database. A group role given by the owner applies
+			// at once: the member's 'want' takes the new role bits too.
+			update := map[string]any{"ModeGiven": modeGiven}
+			if extra := promotedBits(t, modeGiven, userData.modeGiven); extra&^userData.modeWant != 0 {
+				userData.modeWant |= extra
+				update["ModeWant"] = userData.modeWant
+			}
+			if err := store.Subs.Update(t.name, target, update); err != nil {
 				return nil, err
 			}
 
@@ -3518,6 +3535,9 @@ func (t *Topic) replyDelSub(sess *Session, asUid types.Uid, msg *ClientComMessag
 	// Check if the user being ejected is the owner.
 	if (pud.modeGiven & pud.modeWant).IsOwner() {
 		err = errors.New("del.sub: cannot evict topic owner")
+	} else if t.cat == types.TopicCatGrp && t.owner != asUid && (pud.modeGiven&pud.modeWant).IsAdmin() {
+		// MDL Connect: only the owner can remove an admin.
+		err = errors.New("del.sub: only the owner can remove an admin")
 	} else if !pud.modeWant.IsJoiner() {
 		// If the user has banned the topic, subscription should not be deleted. Otherwise user may be re-invited
 		// which defeats the purpose of banning.
