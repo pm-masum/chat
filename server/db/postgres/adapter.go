@@ -3374,7 +3374,8 @@ func (a *adapter) FileGet(fid string) (*t.FileDef, error) {
 	}
 	var fd t.FileDef
 	var ID int64
-	var userId int64
+	// userid is NULL for files uploaded before sign-up (the avatar on the sign-up form).
+	var userId *int64
 	err := a.db.QueryRow(ctx, "SELECT id,createdat,updatedat,userid AS user,status,mimetype,size,etag,location "+
 		"FROM fileuploads WHERE id=$1", store.DecodeUid(id)).Scan(&ID, &fd.CreatedAt, &fd.UpdatedAt, &userId, &fd.Status,
 		&fd.MimeType, &fd.Size, &fd.ETag, &fd.Location)
@@ -3386,7 +3387,9 @@ func (a *adapter) FileGet(fid string) (*t.FileDef, error) {
 	}
 
 	fd.Id = common.EncodeUidString(fd.Id).String()
-	fd.User = store.EncodeUid(userId).String()
+	if userId != nil {
+		fd.User = store.EncodeUid(*userId).String()
+	}
 
 	return &fd, nil
 }
